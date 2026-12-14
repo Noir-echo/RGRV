@@ -13,8 +13,8 @@ android {
         applicationId = "fr.rgrv.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
     }
 
     // Clé de signature : JAMAIS dans le dépôt. Sur GitHub, elle vient des « secrets » du dépôt

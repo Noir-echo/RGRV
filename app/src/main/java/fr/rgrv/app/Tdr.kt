@@ -19,11 +19,21 @@ object Lang {
     const val FR = 0
     const val EN = 1
     const val AUREBESH = 2
+    const val DE = 3
+    const val ES = 4
+    const val JA = 5
+    const val LAST = 5
     var current = FR
 }
 
-/** Texte selon la langue : français, ou anglais (aussi utilisé en Aurebesh). */
-fun tr(fr: String, en: String): String = if (Lang.current == Lang.FR) fr else en
+/** Texte selon la langue : français, anglais (aussi en Aurebesh), ou traduction allemande / espagnole / japonaise. */
+fun tr(fr: String, en: String): String = when (Lang.current) {
+    Lang.FR -> fr
+    Lang.DE -> I18n.t(0, en)
+    Lang.ES -> I18n.t(1, en)
+    Lang.JA -> I18n.t(2, en)
+    else -> en
+}
 
 /** Réglages globaux de l'appli (sauvegardés dans les préférences et le fichier de sauvegarde). */
 object Settings {
@@ -40,6 +50,13 @@ object Settings {
     var soberBg = 0xFF0A0A0C.toInt()
     var soberMain = 0xFFFFE100.toInt()
     var soberAccent = 0xFFFF2A2A.toInt()
+    /** EDIT : après COPIER / COUPER, passer directement en mode coller (0 non, 1 coller et déplacer, 2 coller et remplacer). */
+    var autoPaste = 0
+    /** MIDI IN : canal écouté (0 = tous) et renvoi des notes jouées vers le canal de la piste. */
+    var inChannel = 0
+    var inThru = true
+    /** Enregistrement au clavier (et macros) : true = jeu libre (pas parfaitement sur la grille), false = accroché aux pas. */
+    var recFree = false
 
     /** « 01 » ou « 01 BASSE » selon que le canal a un nom. */
     fun channelLabel(ch: Int): String {

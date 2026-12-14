@@ -115,3 +115,23 @@ Bouton **REC** dans le bandeau du haut, sur toutes les pages :
 
 - Code : écrit pour ce projet.
 - Polices Space Mono (SIL Open Font License 1.1), Aurebesh SilvinoR (SIL OFL 1.1).
+
+---
+
+## Nouveautés v1.2 — reprises de RKTRL (versions 2.5 à 2.9)
+
+- **Langues** : allemand, espagnol et japonais en plus du français et de l'anglais (OPTIONS › LANGUE),
+  y compris les textes propres à RGRV (page SYNTH, instruments, enregistrement).
+- **AUTO** : nouveaux styles de génération (basses house / techno / EBM / trance, acid, accords dub techno,
+  pads sombres, arpèges, ostinato école de Berlin, techno industrielle, riffs rock / métal…).
+- **EDIT du séquenceur** : copier / coller une séquence entière ; copier, couper (en raccourcissant ou en remplissant),
+  supprimer une partie choisie directement dans la grille ; LECTURE (début et fin de lecture d'une piste, solo).
+- **MIDI IN · clavier maître** (LINK › MIDI IN) : un clavier USB ou Bluetooth, ou l'appareil LINK lui-même,
+  enregistre dans le séquenceur, en direct (GRILLE ou LIBRE, appui long sur REC) ou pas à pas.
+  Avec **THRU**, les notes jouées sont renvoyées sur le canal de la piste : si ce canal est celui d'un rack,
+  **tu joues le rack au clavier**.
+- **CONTRÔLEUR MIDI (LEARN)** : un bouton d'un contrôleur matériel pilote un bouton de la page CTRL
+  (et donc un rack si le bouton vise son canal).
+- **Macros** (4, au-dessus de LATCH) : automations de CC enregistrées au fader ou dessinées au doigt,
+  plusieurs paramètres par macro, calées sur la grille ou libres.
+- **Import de fichiers MIDI** (.mid) dans une piste du séquenceur : partie du fichier, piste, canal, tempo, placement.

@@ -24,15 +24,17 @@ class Step(
     @Volatile var accent: Boolean = false,   // vélocité poussée au maximum
     @Volatile var slide: Boolean = false,    // liée à la note suivante (legato + portamento)
     /** Accord libre posé avec le piano roll : intervalles (> 0) ajoutés à la note ; null = accord de la liste. */
-    @Volatile var extra: IntArray? = null
+    @Volatile var extra: IntArray? = null,
+    /** Jeu « libre » : la note part avec un léger retard dans le pas (0–95 % du pas). 0 = pile sur la grille. */
+    @Volatile var micro: Int = 0
 ) {
     fun reset() {
         on = false; note = 60; vel = 100; dur = Durs.DEFAULT; chord = 0; cond = 0; ratch = 1
-        pan = -1; mod = -1; bend = -1; accent = false; slide = false; extra = null
+        pan = -1; mod = -1; bend = -1; accent = false; slide = false; extra = null; micro = 0
     }
     fun hasExpression() = pan >= 0 || mod >= 0 || bend >= 0 || accent || slide
     fun isDefault() = !on && note == 60 && vel == 100 && dur == Durs.DEFAULT && chord == 0 && cond == 0 && ratch == 1 &&
-        !hasExpression() && extra == null
+        !hasExpression() && extra == null && micro == 0
     /** Toutes les notes du pas (avant transposition de la piste). */
     fun allNotes(): List<Int> {
         val x = extra ?: return Chords.intervals[chord.coerceIn(0, Chords.LAST)].map { note + it }.filter { it in 0..127 }
@@ -49,7 +51,7 @@ class Step(
     }
     fun copyFrom(o: Step) {
         on = o.on; note = o.note; vel = o.vel; dur = o.dur; chord = o.chord; cond = o.cond; ratch = o.ratch
-        pan = o.pan; mod = o.mod; bend = o.bend; accent = o.accent; slide = o.slide; extra = o.extra?.copyOf()
+        pan = o.pan; mod = o.mod; bend = o.bend; accent = o.accent; slide = o.slide; extra = o.extra?.copyOf(); micro = o.micro
     }
 }
 
@@ -71,6 +73,11 @@ class SeqTrack(index: Int) {
     /** SOLO : seul ce pas joue (-1 = désactivé). */
     @Volatile var solo = -1
     @Volatile var pos = -1
+    /** Moment (nanoTime) où le pas en cours a démarré et durée d'un pas : pour placer les notes jouées en direct. */
+    @Volatile var posTime = 0L
+    @Volatile var stepNanos = 0L
+    /** Pas qui vient d'être enregistré en direct : on ne le rejoue pas à son premier passage (évite le doublon). */
+    @Volatile var skipOnce = -1
     @Volatile var releaseRequest = false
     internal var loop = 0
     internal var counter = 0
@@ -230,6 +237,8 @@ class Sequencer(private val midi: MidiHub) {
     @Volatile var fx: Destroyer? = null
 
     var clip: TrackClip? = null
+    /** Partie copiée / coupée avec EDIT (collable autant de fois que voulu). */
+    var part: List<Step>? = null
 
     var onStep: (() -> Unit)? = null
 
@@ -395,13 +404,17 @@ class Sequencer(private val midi: MidiHub) {
                 val speed = fxx?.speed(ch) ?: 1.0
                 val stepDur = beat / Divs.perBeat[tr.div.coerceIn(0, Divs.perBeat.size - 1)] / speed
                 advance(tr, fxx?.reverse(ch) == true)
+                tr.posTime = now
+                tr.stepNanos = stepDur.toLong()
                 val sw = swing / 100.0
                 val thisDur = if (count[ti] % 2L == 0L) stepDur * 2 * sw else stepDur * 2 * (1 - sw)
                 val idx = (fxx?.scatter(ch, tr.pos, tr.length) ?: tr.pos).coerceIn(0, MAX_STEPS - 1)
                 val st = tr.steps[idx]
 
                 val soloOk = tr.solo < 0 || idx == tr.solo
-                if (st.on && !tr.mute && soloOk && Conds.pass(st.cond, tr.loop)) {
+                val skip = tr.skipOnce == idx
+                if (skip) tr.skipOnce = -1
+                if (!skip && st.on && !tr.mute && soloOk && Conds.pass(st.cond, tr.loop)) {
                     val x = st.extra
                     var notes = if (x == null) Chords.notes((st.note + tr.transpose).coerceIn(0, 127), st.chord)
                         else (listOf(0) + x.toList()).map { st.note + tr.transpose + it }.filter { it in 0..127 }
@@ -433,7 +446,11 @@ class Sequencer(private val midi: MidiHub) {
                                 .toLong().coerceAtLeast(5_000_000L)
                             // SLIDE : la note déborde sur la suivante (legato → glissé sur un synthé mono)
                             if (st.slide) g = maxOf(g, (stepDur * 1.15).toLong())
-                            playTimed(ch, notes, vel, next[ti], g)
+                            if (st.micro > 0) {
+                                // joué « libre » : départ décalé dans le pas
+                                val at = next[ti] + (thisDur * st.micro.coerceIn(0, 95) / 100.0).toLong()
+                                synchronized(offs) { ons.add(On(at, ch, notes, vel, g)) }
+                            } else playTimed(ch, notes, vel, next[ti], g)
                         } else {
                             // ratchet : r notes réparties dans le pas
                             val g = (slot * minOf(pc, 90) / 100.0).toLong().coerceAtLeast(4_000_000L)

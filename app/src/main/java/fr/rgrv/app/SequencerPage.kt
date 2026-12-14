@@ -18,7 +18,7 @@ import android.widget.Toast
 /**
  * Page 2 — séquenceur inspiré du Zaquencer (BCR32) :
  * 16 pistes x 1024 pas (pages A/B), réglages par piste, édition NOTE / VEL / DURÉE / ACCORD / COND / RATCH,
- * RANDOM, AUTO, EUCLIDE, COPIER/COLLER, KILL.
+ * RANDOM, AUTO, EUCLIDE, EDIT (copier / couper / coller / annuler), KILL.
  */
 class SequencerPage(private val act: Activity, private val seq: Sequencer) {
 
@@ -27,6 +27,10 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
     var onLink: (() -> Unit)? = null
     /** Écoute d'une note du piano roll (canal, note, appuyé/relâché). */
     var onPreview: ((ch: Int, note: Int, on: Boolean) -> Unit)? = null
+    /** MIDI IN : renvoi d'une note vers une machine (canal, note, vélocité ; 0 = relâchée). */
+    var onThru: ((ch: Int, note: Int, vel: Int) -> Unit)? = null
+    /** Une entrée MIDI (clavier maître) est-elle choisie ? */
+    var hasInput: () -> Boolean = { false }
 
     private var current = 0
     private var follow = true
@@ -48,7 +52,24 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
     private lateinit var stLen: Stepper
     private lateinit var stDiv: Stepper
     private lateinit var btnSeq: TdrButton
-    private enum class Pick { NONE, START, END, BOTH_START, BOTH_END, SOLO }
+    private enum class Pick { NONE, START, END, BOTH_START, BOTH_END, SOLO, SEL_START, SEL_END, PASTE_INSERT, PASTE_REPLACE }
+    private enum class Op { COPY, CUT, CUT_SHORTEN, CUT_FILL, DELETE }
+    private var op = Op.COPY
+    private var selStart = -1
+    private lateinit var btnEdit: TdrButton
+    private lateinit var btnRec: TdrButton
+    private var recArmed = false
+    /** Notes tenues au clavier : note → (pas, début, piste). */
+    private class Held(val step: Int, val t0: Long, val track: Int)
+    private val held = HashMap<Int, Held>()
+    private val thruCh = HashMap<Int, Int>()
+    private var chordStep = -1
+    private var chordTime = 0L
+
+    /** Historique pour ANNULER (piste, page A/B, contenu). */
+    private class Snap(val track: Int, val page: Int, val steps: Array<Step>, val length: Int, val start: Int, val solo: Int,
+                       val div: Int, val transpose: Int, val dir: Int)
+    private val undo = ArrayDeque<Snap>()
     private var pick = Pick.NONE
     private lateinit var stTr: Stepper
     private lateinit var stTempo: Stepper
@@ -168,7 +189,7 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         grid = StepGridView(c)
         grid.onEdited = { tabs.invalidate() }
         grid.onLongPress = { showStepExpression(it) }
-        grid.stamp = { i -> stampNotes(i) }
+        grid.stamp = { i -> if (recArmed && !seq.running) { grid.cursor = i; grid.invalidate(); true } else stampNotes(i) }
         center.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val nav = LinearLayout(c)
@@ -191,7 +212,7 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         val flp = LinearLayout.LayoutParams(c.dpi(76), ViewGroup.LayoutParams.MATCH_PARENT)
         flp.leftMargin = c.dpi(6)
         nav.addView(btnFollow, flp)
-        btnPiano = TdrButton(c, "PIANO", Tdr.CYAN).onClick { togglePiano() }
+        btnPiano = TdrButton(c, tr("CLAVIER", "KEYBOARD"), Tdr.CYAN).onClick { togglePiano() }
         val plp = LinearLayout.LayoutParams(c.dpi(68), ViewGroup.LayoutParams.MATCH_PARENT)
         plp.leftMargin = c.dpi(6)
         nav.addView(btnPiano, plp)
@@ -241,21 +262,16 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         stTr = Stepper(c, tr("TRANSPO (±1024)", "TRANSPOSE (±1024)"), -1024, 1024, tr.transpose, editable = true,
             onChange = { tr.transpose = it; grid.invalidate() }, compact = true)
         add(stCh, 40); add(stLen, 40); add(stDiv, 40); add(stTr, 40)
-        btnSeq = TdrButton(c, "SEQ", Tdr.YELLOW).onClick { if (pick != Pick.NONE) setPick(Pick.NONE) else showSeqDialog() }
-        add(btnSeq, 34)
-
         btnA = TdrButton(c, "PAGE A", Tdr.CYAN).onClick { setAB(0) }
         btnB = TdrButton(c, "PAGE B", Tdr.CYAN).onClick { setAB(1) }
-        pair(btnA, btnB)
-        pair(
-            TdrButton(c, tr("COPIER", "COPY"), Tdr.GREEN).onClick {
-                seq.copy(tr)
-                toast(tr("Piste ${current + 1} copiée", "Track ${current + 1} copied"))
-            },
-            TdrButton(c, tr("COLLER", "PASTE"), Tdr.GREEN).onClick {
-                if (seq.paste(tr)) { refreshTrack(); toast(tr("Séquence collée", "Sequence pasted")) }
-                else toast(tr("Rien à coller : copie d'abord une piste", "Nothing to paste: copy a track first"))
-            })
+        pair(btnA, btnB, 34)
+
+        btnSeq = TdrButton(c, tr("LECTURE", "PLAYBACK"), Tdr.YELLOW).onClick { if (pick != Pick.NONE) setPick(Pick.NONE) else showSeqDialog() }
+        add(btnSeq, 32)
+        btnEdit = TdrButton(c, "EDIT", Tdr.GREEN).onClick { if (pick != Pick.NONE) setPick(Pick.NONE) else showEdit() }
+        btnRec = TdrButton(c, "● REC", Tdr.RED).onClick { toggleRec() }
+        btnRec.setOnLongClickListener { showRecOptions(); true }
+        pair(btnEdit, btnRec, 32)
         add(TdrButton(c, "AUTO", Tdr.ORANGE).onClick { showAuto() }, 32)
         add(TdrButton(c, tr("EUCLIDIEN", "EUCLIDEAN"), Tdr.VIOLET).onClick { showEuclid() }, 32)
         add(TdrButton(c, "RANDOM", Tdr.MAGENTA).onClick { showRandom() }, 32)
@@ -452,13 +468,25 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
     private fun setPick(m: Pick) {
         pick = m
         btnSeq.text = when (m) {
-            Pick.NONE -> if (tr.solo >= 0) "SEQ · SOLO ${tr.solo + 1}" else "SEQ"
+            Pick.NONE -> if (tr.solo >= 0) tr("LECTURE · SOLO ", "PLAYBACK · SOLO ") + (tr.solo + 1) else tr("LECTURE", "PLAYBACK")
             Pick.START, Pick.BOTH_START -> tr("▸ TOUCHE LE DÉBUT", "▸ TAP THE START")
             Pick.END, Pick.BOTH_END -> tr("▸ TOUCHE LA FIN", "▸ TAP THE END")
             Pick.SOLO -> tr("▸ TOUCHE LE PAS SOLO", "▸ TAP THE SOLO STEP")
+            else -> tr("LECTURE", "PLAYBACK")
         }
-        btnSeq.accent = if (m == Pick.NONE) Tdr.YELLOW else Tdr.ACCENT
-        btnSeq.active = m != Pick.NONE
+        val playbackPick = m in listOf(Pick.START, Pick.END, Pick.BOTH_START, Pick.BOTH_END, Pick.SOLO)
+        btnSeq.accent = if (playbackPick) Tdr.ACCENT else Tdr.YELLOW
+        btnSeq.active = playbackPick
+        val editPick = m in listOf(Pick.SEL_START, Pick.SEL_END, Pick.PASTE_INSERT, Pick.PASTE_REPLACE)
+        btnEdit.text = when (m) {
+            Pick.SEL_START -> tr("▸ TOUCHE LE DÉBUT", "▸ TAP THE START")
+            Pick.SEL_END -> tr("▸ TOUCHE LA FIN", "▸ TAP THE END")
+            Pick.PASTE_INSERT, Pick.PASTE_REPLACE -> tr("▸ TOUCHE OÙ COLLER · FINI", "▸ TAP WHERE TO PASTE · DONE")
+            else -> "EDIT"
+        }
+        btnEdit.accent = if (editPick) Tdr.ACCENT else Tdr.GREEN
+        btnEdit.active = editPick
+        if (!editPick || m == Pick.SEL_START) { grid.selFrom = -1; grid.selTo = -1 }
         grid.onPick = if (m == Pick.NONE) null else { i -> onPicked(i) }
         grid.invalidate()
     }
@@ -475,6 +503,27 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
                 if (tr.start > i) tr.start = i
             }
             Pick.SOLO -> tr.solo = i
+            Pick.SEL_START -> {
+                selStart = i
+                grid.selFrom = i; grid.selTo = -1
+                setPick(Pick.SEL_END); return
+            }
+            Pick.SEL_END -> {
+                applyOp(minOf(selStart, i), maxOf(selStart, i))
+                refreshTrack()
+                // option : enchaîner directement sur COLLER (sauf après SUPPRIMER)
+                val next = if (op == Op.DELETE) Pick.NONE else when (Settings.autoPaste) {
+                    1 -> Pick.PASTE_INSERT; 2 -> Pick.PASTE_REPLACE; else -> Pick.NONE
+                }
+                setPick(next); return
+            }
+            Pick.PASTE_INSERT, Pick.PASTE_REPLACE -> {
+                pasteAt(i, pick == Pick.PASTE_INSERT)
+                val keep = pick
+                refreshTrack()
+                setPick(keep)                      // reste armé : on peut coller encore
+                return
+            }
             Pick.NONE -> {}
         }
         stLen.update(tr.length, false)
@@ -483,9 +532,330 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         setPick(Pick.NONE)
     }
 
+    // ------------------------------------------------------------ EDIT : copier, couper, coller, annuler
+    private fun snapshot() {
+        val t = tr
+        undo.addLast(Snap(current, t.page, Array(MAX_STEPS) { Step().also { s -> s.copyFrom(t.steps[it]) } },
+            t.length, t.start, t.solo, t.div, t.transpose, t.dir))
+        while (undo.size > 20) undo.removeFirst()
+    }
+
+    private fun undoLast(): Boolean {
+        val s = undo.removeLastOrNull() ?: return false
+        val t = seq.tracks[s.track]
+        val dst = t.patterns[s.page]
+        for (i in 0 until MAX_STEPS) dst[i].copyFrom(s.steps[i])
+        t.length = s.length; t.start = s.start; t.solo = s.solo
+        t.div = s.div; t.transpose = s.transpose; t.dir = s.dir
+        t.releaseRequest = true
+        if (s.track != current) selectTrack(s.track)
+        if (t.page != s.page) setAB(s.page)
+        refreshTrack()
+        return true
+    }
+
+    private fun copyRange(a: Int, b: Int): List<Step> = (a..b).map { Step().also { s -> s.copyFrom(tr.steps[it]) } }
+
+    /** Applique l'opération choisie dans EDIT sur les pas a..b (inclus). */
+    private fun applyOp(a: Int, b: Int) {
+        val t = tr
+        val st = t.steps
+        val n = b - a + 1
+        snapshot()
+        when (op) {
+            Op.COPY -> { seq.part = copyRange(a, b); undo.removeLastOrNull() }
+            Op.CUT -> { seq.part = copyRange(a, b); for (i in a..b) st[i].reset() }
+            Op.DELETE -> for (i in a..b) st[i].reset()
+            Op.CUT_SHORTEN -> {
+                seq.part = copyRange(a, b)
+                for (i in a until MAX_STEPS) if (i + n < MAX_STEPS) st[i].copyFrom(st[i + n]) else st[i].reset()
+                // le point de fin recule avec la partie déplacée
+                val inside = (minOf(b, t.length - 1) - a + 1).coerceAtLeast(0)
+                t.length = (t.length - inside).coerceAtLeast(1)
+                if (t.start > b) t.start -= n else if (t.start >= a) t.start = a
+                t.start = t.start.coerceIn(0, t.length - 1)
+                if (t.solo in a..b) t.solo = -1 else if (t.solo > b) t.solo -= n
+                stLen.update(t.length, false)
+            }
+            Op.CUT_FILL -> {
+                seq.part = copyRange(a, b)
+                // remplit avec la mesure (16 pas) qui précède la sélection, répétée
+                val unit = minOf(16, a)
+                for (k in 0 until n) {
+                    if (unit == 0) st[a + k].reset() else st[a + k].copyFrom(st[a - unit + (k % unit)])
+                }
+            }
+        }
+        t.releaseRequest = true
+        toast(when (op) {
+            Op.COPY -> tr("$n pas copiés", "$n steps copied")
+            Op.CUT -> tr("$n pas coupés", "$n steps cut")
+            Op.CUT_SHORTEN -> tr("$n pas coupés, la suite est remontée", "$n steps cut, the rest moved back")
+            Op.CUT_FILL -> tr("$n pas coupés et remplis", "$n steps cut and filled")
+            Op.DELETE -> tr("$n pas supprimés", "$n steps deleted")
+        })
+    }
+
+    /** Partie à coller : celle copiée avec EDIT, sinon la séquence entière copiée. */
+    private fun pasteSource(): List<Step>? =
+        seq.part ?: seq.clip?.let { c -> (0 until c.length).map { Step().also { s -> s.copyFrom(c.steps[it]) } } }
+
+    private fun pasteAt(i: Int, insert: Boolean) {
+        val src = pasteSource() ?: return
+        val t = tr
+        val st = t.steps
+        val n = src.size
+        snapshot()
+        if (insert) {
+            // décale ce qui était là après la partie collée
+            for (k in MAX_STEPS - 1 downTo i + n) st[k].copyFrom(st[k - n])
+            t.length = if (i < t.length) minOf(MAX_STEPS, t.length + n) else maxOf(t.length, minOf(MAX_STEPS, i + n))
+            if (t.start >= i) t.start = minOf(t.start + n, t.length - 1)
+            if (t.solo >= i) t.solo = -1
+        } else {
+            t.length = maxOf(t.length, minOf(MAX_STEPS, i + n))
+        }
+        for (k in 0 until n) if (i + k < MAX_STEPS) st[i + k].copyFrom(src[k])
+        stLen.update(t.length, false)
+        t.releaseRequest = true
+    }
+
+    private fun showEdit() {
+        val c: Context = act
+        val d = TdrDialog(c, tr("EDIT // PISTE ${current + 1}", "EDIT // TRACK ${current + 1}"), Tdr.GREEN)
+        fun two(a: Pair<String, () -> Unit>, b: Pair<String, () -> Unit>?, enabledB: Boolean = true, acc: Int = Tdr.GREEN) {
+            val row = LinearLayout(c)
+            row.orientation = LinearLayout.HORIZONTAL
+            val l1 = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f); l1.rightMargin = c.dpi(6)
+            row.addView(TdrButton(c, a.first, acc).onClick { a.second() }, l1)
+            if (b != null) {
+                val bb = TdrButton(c, b.first, acc).onClick { b.second() }
+                bb.isEnabled = enabledB
+                row.addView(bb, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            } else row.addView(View(c), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            d.row(row, 40)
+        }
+        fun select(o: Op) { op = o; d.dismiss(); setPick(Pick.SEL_START) }
+
+        d.section(tr("SÉQUENCE ENTIÈRE", "WHOLE SEQUENCE"))
+        two(tr("COPIER SÉQUENCE", "COPY SEQUENCE") to {
+                seq.copy(tr); d.dismiss()
+                toast(tr("Piste ${current + 1} copiée", "Track ${current + 1} copied"))
+            },
+            tr("COLLER SÉQUENCE", "PASTE SEQUENCE") to {
+                snapshot()
+                if (seq.paste(tr)) { refreshTrack(); toast(tr("Séquence collée", "Sequence pasted")) }
+                else { undo.removeLastOrNull(); toast(tr("Rien à coller : copie d'abord une piste", "Nothing to paste: copy a track first")) }
+                d.dismiss()
+            }, seq.clip != null)
+
+        d.section(tr("PARTIE", "PART"))
+        d.note(tr("Choisis une action, puis touche le premier pas et le dernier pas de la partie dans la grille.",
+            "Pick an action, then tap the first and the last step of the part in the grid."))
+        two(tr("COPIER UNE PARTIE", "COPY A PART") to { select(Op.COPY) },
+            tr("COUPER UNE PARTIE", "CUT A PART") to { select(Op.CUT) })
+        two(tr("COUPER ET RACCOURCIR", "CUT AND SHORTEN") to { select(Op.CUT_SHORTEN) },
+            tr("COUPER ET REMPLIR", "CUT AND FILL") to { select(Op.CUT_FILL) })
+        two(tr("SUPPRIMER UNE PARTIE", "DELETE A PART") to { select(Op.DELETE) }, null)
+        d.note(tr("Raccourcir : ce qui suit remonte et la fin de la séquence recule d'autant. Remplir : la partie est remplacée par la mesure (16 pas) qui la précède.",
+            "Shorten: what follows moves back and the sequence end moves back too. Fill: the part is replaced by the bar (16 steps) just before it."))
+
+        d.section(tr("COLLER", "PASTE"))
+        val has = pasteSource() != null
+        val what = seq.part?.let { tr("Partie en mémoire : ${it.size} pas.", "Part in memory: ${it.size} steps.") }
+            ?: if (seq.clip != null) tr("En mémoire : la séquence copiée.", "In memory: the copied sequence.")
+            else tr("Rien en mémoire : copie ou coupe d'abord.", "Nothing in memory: copy or cut first.")
+        d.note(what + " " + tr("Touche ensuite un pas pour coller, autant de fois que tu veux. Appuie sur EDIT pour finir.",
+            "Then tap a step to paste, as many times as you like. Press EDIT when done."))
+        val row = LinearLayout(c)
+        row.orientation = LinearLayout.HORIZONTAL
+        val pIns = TdrButton(c, tr("COLLER ET DÉPLACER", "PASTE AND MOVE"), Tdr.GREEN).onClick { d.dismiss(); setPick(Pick.PASTE_INSERT) }
+        val pRep = TdrButton(c, tr("COLLER ET REMPLACER", "PASTE AND REPLACE"), Tdr.GREEN).onClick { d.dismiss(); setPick(Pick.PASTE_REPLACE) }
+        pIns.isEnabled = has; pRep.isEnabled = has
+        val l1 = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f); l1.rightMargin = c.dpi(6)
+        row.addView(pIns, l1)
+        row.addView(pRep, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        d.row(row, 40)
+
+        d.section(tr("APRÈS COPIER / COUPER", "AFTER COPY / CUT"))
+        d.body.addView(choiceGrid(c, arrayOf(tr("RIEN", "NOTHING"), tr("COLLER ET DÉPLACER", "PASTE AND MOVE"), tr("COLLER ET REMPLACER", "PASTE AND REPLACE")),
+            3, Settings.autoPaste, Tdr.GREEN) { Settings.autoPaste = it; Store.saveSettings(act) })
+        d.note(tr("Une fois la partie copiée ou coupée, le mode coller choisi s'active tout seul : touche simplement où coller.",
+            "Once the part is copied or cut, the chosen paste mode turns on by itself: just tap where to paste."))
+
+        d.section(tr("ANNULER", "UNDO"))
+        val bUndo = d.button(tr("ANNULER LA DERNIÈRE ACTION", "UNDO LAST ACTION"), Tdr.ACCENT) {
+            d.dismiss()
+            if (!undoLast()) toast(tr("Rien à annuler", "Nothing to undo"))
+        }
+        bUndo.isEnabled = undo.isNotEmpty()
+
+        d.action(tr("FERMER", "CLOSE"), Tdr.DIM) { d.dismiss() }
+        d.show()
+    }
+
+    // ------------------------------------------------------------ MIDI IN : enregistrement depuis un clavier maître
+    private fun toggleRec() {
+        if (!recArmed && !hasInput()) {
+            toast(tr("Choisis d'abord un clavier dans LINK › MIDI IN", "First pick a keyboard in LINK › MIDI IN"))
+            onLink?.invoke(); return
+        }
+        recArmed = !recArmed
+        btnRec.active = recArmed
+        btnRec.accent = if (recArmed) Tdr.ACCENT else Tdr.RED
+        held.clear(); chordStep = -1
+        if (recArmed) {
+            snapshot()                                   // ANNULER efface tout l'enregistrement
+            if (grid.cursor < 0) grid.cursor = tr.start.coerceIn(0, tr.length - 1)
+            toast(if (seq.running) (if (Settings.recFree) tr("REC en direct · LIBRE : les notes gardent ton placement exact (appui long sur REC pour changer)", "Live REC · FREE: notes keep your exact timing (long-press REC to change)")
+                    else tr("REC en direct · GRILLE : les notes s'accrochent au pas le plus proche (appui long sur REC pour changer)", "Live REC · GRID: notes snap to the nearest step (long-press REC to change)"))
+                else tr("REC pas à pas : chaque note (ou accord) remplit la case puis avance. Touche une case pour déplacer le curseur.",
+                    "Step REC: each note (or chord) fills the step then moves on. Tap a step to move the cursor."))
+        } else grid.cursor = -1
+        grid.invalidate()
+    }
+
+    // ------------------------------------------------------------ IMPORT D'UN FICHIER MIDI
+    /** Fichier .mid choisi dans les options : on choisit la partie, la piste, le canal et le tempo. */
+    fun showMidiImport(bytes: ByteArray) {
+        val c: Context = act
+        val f = try { MidiFile(bytes) } catch (e: Exception) { null }
+        if (f == null || f.parts.isEmpty()) {
+            toast(tr("Fichier MIDI illisible ou sans notes", "Unreadable MIDI file or no notes")); return
+        }
+        val d = TdrDialog(c, tr("IMPORT // FICHIER MIDI", "IMPORT // MIDI FILE"), Tdr.CYAN)
+        d.section(tr("1 · PARTIE DU FICHIER", "1 · PART OF THE FILE"))
+        var part = 0
+        val labels = f.parts.map { pt ->
+            val nm = pt.name.ifBlank { tr("PISTE ", "TRACK ") + (pt.track + 1) }
+            "${nm.uppercase()} · CH %02d · ${pt.notes.size} NOTES".format(pt.channel)
+        }.toTypedArray()
+        d.body.addView(choiceGrid(c, labels, 1, 0, Tdr.CYAN) { part = it })
+
+        d.section(tr("2 · DESTINATION", "2 · DESTINATION"))
+        var target = current
+        val stCanal = Stepper(c, tr("CANAL MIDI", "MIDI CHANNEL"), 1, 16, seq.tracks[current].channel,
+            fmt = { Settings.channelLabel(it) }, onChange = {})
+        val stTrack = Stepper(c, tr("PISTE DU SÉQUENCEUR", "SEQUENCER TRACK"), 1, TRACKS, current + 1, onChange = {
+            target = it - 1; stCanal.update(seq.tracks[target].channel, false)
+        })
+        d.row(stTrack, 40)
+        d.row(stCanal, 40)
+        d.note(tr("La piste choisie est remplacée (page A ou B en cours). ANNULER dans EDIT revient en arrière.",
+            "The chosen track is replaced (current page A or B). UNDO in EDIT takes you back."))
+
+        d.section(tr("3 · TEMPO ET PLACEMENT", "3 · TEMPO AND TIMING"))
+        var useTempo = false
+        val tempoTxt = f.bpm?.let { tr("UTILISER LE TEMPO DU FICHIER ($it BPM)", "USE THE FILE TEMPO ($it BPM)") }
+            ?: tr("PAS DE TEMPO DANS CE FICHIER", "NO TEMPO IN THIS FILE")
+        val bTempo = TdrButton(c, tempoTxt, Tdr.CYAN)
+        bTempo.isEnabled = f.bpm != null
+        bTempo.onClick { useTempo = !useTempo; bTempo.active = useTempo }
+        d.row(bTempo, 38)
+        var free = false
+        d.body.addView(choiceGrid(c, arrayOf(tr("ACCROCHÉ À LA GRILLE", "SNAPPED TO GRID"), tr("PLACEMENT LIBRE", "FREE TIMING")), 2, 0, Tdr.CYAN) { free = it == 1 })
+        d.note(tr("1 pas = 1 double croche. Les notes jouées ensemble deviennent un accord. PLACEMENT LIBRE garde le groove du fichier (notes un peu avant / après le temps).",
+            "1 step = one 16th note. Notes played together become a chord. FREE TIMING keeps the file's groove (notes slightly ahead / behind the beat)."))
+
+        d.action(tr("ANNULER", "CANCEL"), Tdr.DIM) { d.dismiss() }
+        d.action(tr("IMPORTER", "IMPORT"), primary = true) {
+            if (target != current) selectTrack(target)
+            snapshot()
+            val t = seq.tracks[target]
+            t.channel = stCanal.value
+            t.div = Divs.D16
+            t.start = 0; t.solo = -1
+            val (len, dropped) = MidiFile.toSteps(f.parts[part], f.ppq, free, t.steps, t.transpose)
+            t.length = len
+            t.releaseRequest = true
+            if (useTempo) f.bpm?.let { seq.bpm = it.coerceIn(20, 300); refreshTempo() }
+            refreshTrack()
+            header.invalidate()
+            toast(tr("Importé : $len pas", "Imported: $len steps") +
+                if (dropped > 0) tr(" ($dropped notes au-delà de 1024 pas ignorées)", " ($dropped notes beyond 1024 steps skipped)") else "")
+            d.dismiss()
+        }
+        d.show()
+    }
+
+    /** Appui long sur REC : jeu libre ou accroché à la grille. */
+    private fun showRecOptions() {
+        val c: Context = act
+        val d = TdrDialog(c, tr("REC // OPTIONS", "REC // OPTIONS"), Tdr.RED)
+        d.section(tr("PLACEMENT DES NOTES EN DIRECT", "LIVE NOTE PLACEMENT"))
+        d.body.addView(choiceGrid(c, arrayOf(tr("GRILLE", "GRID"), tr("LIBRE", "FREE")), 2, if (Settings.recFree) 1 else 0, Tdr.ACCENT) {
+            Settings.recFree = it == 1; Store.saveSettings(act)
+        })
+        d.note(tr("GRILLE : chaque note s'accroche au pas le plus proche. LIBRE : la note garde ton placement exact, un peu avant ou après le temps, comme un vrai jeu. Le pas à pas (séquenceur à l'arrêt) remplit toujours les cases une par une.",
+            "GRID: each note snaps to the nearest step. FREE: the note keeps your exact timing, slightly ahead or behind the beat, like real playing. Step entry (sequencer stopped) always fills the steps one by one."))
+        d.action(tr("FERMER", "CLOSE"), Tdr.DIM) { d.dismiss() }
+        d.show()
+    }
+
+    /** Note reçue du clavier maître (thread principal). */
+    fun onMidiIn(ch: Int, note: Int, vel: Int) {
+        if (Settings.inChannel != 0 && ch != Settings.inChannel) return
+        val t = tr
+        // renvoi vers la machine de la piste, pour entendre ce qu'on joue
+        if (Settings.inThru) {
+            if (vel > 0) { thruCh[note] = t.channel; onThru?.invoke(t.channel, note, vel) }
+            else onThru?.invoke(thruCh.remove(note) ?: t.channel, note, 0)
+        }
+        if (!recArmed) return
+        val n = (note - t.transpose).coerceIn(0, 127)
+        val now = System.nanoTime()
+        if (vel > 0) {
+            val idx: Int
+            var micro = 0
+            if (seq.running && t.pos >= 0 && Settings.recFree) {
+                // direct LIBRE : pas en cours + décalage exact dans le pas
+                idx = t.pos
+                if (t.stepNanos > 0) micro = ((now - t.posTime) * 100 / t.stepNanos).toInt().coerceIn(0, 95)
+            } else if (seq.running && t.pos >= 0) {
+                // direct GRILLE : pas le plus proche (le suivant si on est dans la 2e moitié du pas)
+                val late = t.stepNanos > 0 && now - t.posTime > t.stepNanos / 2
+                var i = t.pos
+                if (late) { i = t.pos + 1; if (i >= t.length) i = t.start.coerceIn(0, t.length - 1) }
+                idx = i
+                if (idx != t.pos) t.skipOnce = idx      // déjà entendu en direct : pas de doublon au passage
+            } else {
+                if (grid.cursor < 0) grid.cursor = t.start.coerceIn(0, t.length - 1)
+                idx = grid.cursor
+            }
+            val st = t.steps[idx]
+            // accord : notes arrivées ensemble (ou tenues ensemble en pas à pas) = même case
+            val sameChord = idx == chordStep && (held.isNotEmpty() || now - chordTime < 60_000_000L)
+            if (sameChord && st.on) st.setNotes(st.allNotes() + n)
+            else {
+                st.reset(); st.on = true; st.setNotes(listOf(n)); st.dur = Durs.DEFAULT
+                st.micro = micro
+            }
+            st.vel = maxOf(if (sameChord) st.vel else 1, vel.coerceIn(1, 127))
+            chordStep = idx; chordTime = now
+            held[note] = Held(idx, now, current)
+        } else {
+            val h = held.remove(note) ?: return
+            if (seq.running && t.stepNanos > 0 && h.track == current) {
+                // durée réelle de la note, en % d'un pas
+                val pct = ((now - h.t0) * 100 / t.stepNanos).toInt().coerceAtLeast(10)
+                val st = t.steps[h.step]
+                val d = Durs.nearest(pct)
+                if (Durs.pct[d] > Durs.pct[st.dur.coerceIn(0, Durs.LAST)] || held.values.none { it.step == h.step }) st.dur = d
+            }
+            if (!seq.running && held.isEmpty()) {
+                // pas à pas : accord terminé → case suivante
+                var nx = grid.cursor + 1
+                if (nx >= t.length) nx = t.start.coerceIn(0, t.length - 1)
+                grid.cursor = nx
+                if (nx / PAGE_STEPS != grid.viewPage) goPage(nx / PAGE_STEPS)
+            }
+        }
+        grid.invalidate()
+    }
+
     private fun showSeqDialog() {
         val c: Context = act
-        val d = TdrDialog(c, tr("SEQ // PISTE ${current + 1}", "SEQ // TRACK ${current + 1}"))
+        val d = TdrDialog(c, tr("LECTURE // PISTE ${current + 1}", "PLAYBACK // TRACK ${current + 1}"))
         d.section(tr("SENS DE LECTURE", "PLAY DIRECTION"))
         d.body.addView(choiceGrid(c, Dirs.labels(), 4, tr.dir, Tdr.ACCENT) { tr.dir = it })
 
@@ -710,23 +1080,32 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         d.show()
     }
 
-    private fun describe(t: Int): String = when (t) {
-        0 -> tr("Basse house / disco / funk sur 2 mesures.", "House / disco / funk bass over 2 bars.")
-        1 -> tr("Mélodie en question / réponse, notes liées.", "Call-and-response melody with tied notes.")
-        2 -> tr("Ligne acid façon 303 : accents et slides (activer le portamento du synthé).",
+    private fun describe(t: Int): String = when (AutoGen.id(t)) {
+        "FUNKY" -> tr("Basse house / disco / funk sur 2 mesures.", "House / disco / funk bass over 2 bars.")
+        "TECHNO" -> tr("Basse techno roulante en contretemps.", "Rolling off-beat techno bass.")
+        "EBM" -> tr("Basse EBM en doubles croches, octaves qui claquent.", "Driving EBM 16th-note bass with snapping octaves.")
+        "TRANCE" -> tr("Basse galopante en tierces sur 4 mesures, comme dans la trance (croche + deux doubles, ou roulement en contretemps).",
+            "Galloping bass in thirds over 4 bars, trance style (8th + two 16ths, or rolling off-beat).")
+        "LEAD" -> tr("Mélodie en question / réponse, notes liées.", "Call-and-response melody with tied notes.")
+        "ACID" -> tr("Ligne acid façon 303 : accents et slides (activer le portamento du synthé).",
             "303-style acid line: accents and slides (turn on the synth's portamento).")
-        3 -> tr("Accords longs et mouvants sur 4 mesures (synthé polyphonique).",
+        "PAD" -> tr("Accords longs et mouvants sur 4 mesures (synthé polyphonique).",
             "Long, moving chords over 4 bars (polyphonic synth).")
-        4 -> tr("Une note tenue en continu (∞).", "One continuously held note (∞).")
-        5 -> tr("Arpège qui suit une grille d'accords.", "Arpeggio following a chord progression.")
-        6 -> tr("Basse techno roulante en contretemps.", "Rolling off-beat techno bass.")
-        7 -> tr("Ostinato hypnotique façon école de Berlin.", "Hypnotic Berlin-school ostinato.")
-        8 -> tr("Riff rock / métal en power chords : chugs étouffés + accords plaqués (synthé polyphonique).",
+        "ATMOS" -> tr("Deux longs accords dissonants et sombres sur 4 mesures : secondes frottées, tritons, clusters (synthé polyphonique, son de pad).",
+            "Two long, dark, dissonant chords over 4 bars: rubbing seconds, tritones, clusters (polyphonic synth, pad sound).")
+        "DUB" -> tr("Accords mineurs ouverts (m7, m9, m11) plaqués en contretemps, suivis d'échos qui s'éteignent, esprit dub techno. Ajoute un vrai délai pour l'effet complet.",
+            "Open minor chords (m7, m9, m11) stabbed off-beat, followed by fading echoes, dub techno style. Add a real delay for the full effect.")
+        "DRONE" -> tr("Une note tenue en continu (∞).", "One continuously held note (∞).")
+        "ARP" -> tr("Arpège qui suit une grille d'accords.", "Arpeggio following a chord progression.")
+        "BERLIN" -> tr("Ostinato hypnotique façon école de Berlin.", "Hypnotic Berlin-school ostinato.")
+        "NOIR" -> tr("Techno sombre et industrielle : basse lourde en doubles croches, notes répétées, accents en 3-3-2, seconde mineure et triton pour la tension. À jouer sur un son saturé.",
+            "Dark, industrial techno: heavy repeated 16th-note bass, 3-3-2 accents, minor second and tritone for tension. Play it through a distorted sound.")
+        "RIFF" -> tr("Riff rock / métal en power chords : chugs étouffés + accords plaqués (synthé polyphonique).",
             "Rock / metal power-chord riff: palm-muted chugs + chord stabs (polyphonic synth).")
-        9 -> tr("Chugs graves syncopés, rafales et dissonances, esprit bandes-son métal industriel. Longueur parfois impaire.",
+        "DJENT" -> tr("Chugs graves syncopés, rafales et dissonances, esprit bandes-son métal industriel. Longueur parfois impaire.",
             "Low syncopated chugs, bursts and dissonances, industrial-metal soundtrack style. Sometimes odd length.")
-        10 -> tr("Basse EBM en doubles croches, octaves qui claquent.", "Driving EBM 16th-note bass with snapping octaves.")
         else -> tr("Solo de guitare / synthé : montées, descentes, trilles et notes tenues (pentatonique).",
             "Guitar / synth solo: runs, trills and held notes (pentatonic).")
     }
+
 }
